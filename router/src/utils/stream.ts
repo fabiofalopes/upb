@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 
 // ── SSE Parser: parses raw SSE text from provider into parsed events ──
 
-function parseSSELines(buffer: string): string[] {
+export function parseSSELines(buffer: string): string[] {
   const events: string[] = [];
   let i = 0;
   while (true) {

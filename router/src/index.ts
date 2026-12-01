@@ -5,6 +5,7 @@
 // Intake endpoints:
 //   POST /v1/messages          — Anthropic format (Claude Code)
 //   POST /v1/chat/completions  — OpenAI format (OpenCode, Hermes)
+//   POST /v1/responses         — OpenAI Responses format (Codex)
 //   GET  /v1/models             — OpenAI format (model listing)
 //   GET  /health                — Health check
 
@@ -16,12 +17,14 @@ import { loadConfig } from './middleware/config.js';
 import { loadRouterConfig, type ProviderDefinition, type RouterConfig } from './middleware/router-config.js';
 import { translateRequest, translateResponse, translateError, estimateTokenCount } from './utils/translate.js';
 import { AnthropicStreamTransformer, createKeepaliveStream } from './utils/stream.js';
+import { responsesRequestToChat, chatToResponsesResponse, ChatToResponsesStream } from './utils/responses.js';
 import { getAdapter, listAdapters } from './adapters/registry.js';
 import { classifyFailure, shouldRetry, getRetryDelay, FailoverReason } from './utils/errors.js';
 import { listGatewayModels } from './utils/gateway.js';
 import { logUsage, extractUsage, extractUsageFromSSE, computeCostUsd, aggregateUsage } from './utils/usage-logger.js';
 import { CooldownRegistry, DEFAULT_COOLDOWN_SECONDS, ProviderQuarantinedError } from './utils/cooldown.js';
 import { mergeProviderHeaders } from './utils/headers.js';
+import { log } from './utils/log.js';
 import type { AnthropicRequest } from './types/anthropic.js';
 import type { ProviderAdapter } from './adapters/types.js';
 import type { ModelPricing } from './middleware/router-config.js';
@@ -161,7 +164,7 @@ function enforceCooldown(resolved: ResolvedProvider): ResolvedProvider {
   if (!cooldown.isQuarantined(resolved.name)) return resolved;
   const alternate = findAlternateProvider(resolved.model, resolved.name);
   if (alternate) {
-    console.log(`[cooldown] FAILOVER ${resolved.name} → ${alternate.name} for ${resolved.model} (${cooldown.remainingSeconds(resolved.name)}s quarantine remaining)`);
+    log(`[cooldown] FAILOVER ${resolved.name} → ${alternate.name} for ${resolved.model} (${cooldown.remainingSeconds(resolved.name)}s quarantine remaining)`);
     return alternate;
   }
   throw new ProviderQuarantinedError(resolved.name, cooldown.remainingSeconds(resolved.name), resolved.model);
@@ -276,6 +279,11 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     return handleAnthropicRequest(req, res);
   }
 
+  // ── POST /v1/responses — OpenAI Responses API (Codex) ──
+  if (req.method === 'POST' && (req.url === '/v1/responses' || req.url?.startsWith('/v1/responses?'))) {
+    return handleResponsesRequest(req, res);
+  }
+
   // ── POST /v1/messages/count_tokens — Token count stub ──
   if (req.method === 'POST' && req.url === '/v1/messages/count_tokens') {
     return handleCountTokens(req, res);
@@ -321,7 +329,7 @@ async function handleOpenAIRequest(req: http.IncomingMessage, res: http.ServerRe
     return;
   }
 
-  console.log(`[openai] ${isStream ? 'STREAM' : 'SYNC'} ${model} → ${resolved.name}/${resolved.model} | adapter: ${resolved.adapter.name}`);
+  log(`[openai] ${isStream ? 'STREAM' : 'SYNC'} ${model} → ${resolved.name}/${resolved.model} | adapter: ${resolved.adapter.name}`);
 
   // Build provider URL and headers
   const baseUrl = resolved.definition.base_url.replace(/\/$/, '');
@@ -348,6 +356,64 @@ async function handleOpenAIRequest(req: http.IncomingMessage, res: http.ServerRe
 
   // Forward with retry
   await forwardToProvider(providerUrl, outboundHeaders, outboundBody, isStream, res, resolved, model);
+}
+
+// ── Responses Intake Handler (for Codex) ──
+// Codex only speaks the Responses API (list-shaped input, stream: true).
+// Like the OpenAI intake, the client's own Authorization header is not the
+// local secret — the upstream credential comes from the resolved provider.
+
+async function handleResponsesRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  let responsesBody: Record<string, unknown>;
+  try {
+    const raw = await readBody(req);
+    responsesBody = JSON.parse(raw);
+  } catch (err) {
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: `Invalid JSON: ${(err as Error).message}`, type: 'invalid_request_error' } }));
+    return;
+  }
+
+  const model = (responsesBody.model as string) || 'unknown';
+  const isStream = responsesBody.stream === true;
+  const chatBody = responsesRequestToChat(responsesBody);
+
+  // Resolve provider
+  let resolved: ResolvedProvider;
+  try {
+    resolved = enforceCooldown(resolveProvider(model));
+  } catch (err) {
+    const quarantined = err instanceof ProviderQuarantinedError;
+    res.writeHead(quarantined ? 503 : 502, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: (err as Error).message, type: quarantined ? 'overloaded_error' : 'api_error' } }));
+    return;
+  }
+
+  log(`[responses] ${isStream ? 'STREAM' : 'SYNC'} ${model} → ${resolved.name}/${resolved.model} | adapter: ${resolved.adapter.name}`);
+
+  const baseUrl = resolved.definition.base_url.replace(/\/$/, '');
+  const providerUrl = `${baseUrl}/chat/completions`;
+  const outboundHeaders: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...resolved.adapter.extraHeaders,
+  };
+  if (resolved.definition.api_key) {
+    const key = resolved.definition.api_key.replace(/^\$\{(.+?):-?(.*?)\}$/, (_m: string, _env: string, fallback: string) => {
+      return process.env[_env] || fallback;
+    });
+    if (key) {
+      outboundHeaders['Authorization'] = `Bearer ${key}`;
+    }
+  }
+
+  const outboundBody = {
+    ...chatBody,
+    model: resolved.model,
+    ...(isStream ? { stream_options: { include_usage: true } } : {}),
+  };
+
+  // Forward with retry; responses are translated back to the Responses format
+  await forwardToProvider(providerUrl, outboundHeaders, outboundBody, isStream, res, resolved, model, false, 'responses');
 }
 
 // ── Anthropic Intake Handler (for Claude Code) ──
@@ -389,7 +455,7 @@ async function handleAnthropicRequest(req: http.IncomingMessage, res: http.Serve
     return;
   }
 
-  console.log(`[anthropic] ${body.stream ? 'STREAM' : 'SYNC'} ${body.model} → ${resolved.name}/${resolved.model} | messages: ${body.messages.length} | tools: ${body.tools?.length || 0}`);
+  log(`[anthropic] ${body.stream ? 'STREAM' : 'SYNC'} ${body.model} → ${resolved.name}/${resolved.model} | messages: ${body.messages.length} | tools: ${body.tools?.length || 0}`);
 
   // Build adapter-like config for the translate layer
   const adapterConfig = {
@@ -551,7 +617,14 @@ async function forwardToProvider(
   resolved: ResolvedProvider,
   originalModel: string,
   translateResponse_toAnthropic = false,
+  responseDialect: 'openai' | 'anthropic' | 'responses' = 'openai',
 ): Promise<void> {
+  // Intake response dialect: 'anthropic' writes Messages format back,
+  // 'responses' writes the OpenAI Responses format (Codex), 'openai' passes
+  // chat-completions through. Legacy callers set translateResponse_toAnthropic.
+  const dialect = translateResponse_toAnthropic && responseDialect === 'openai'
+    ? 'anthropic'
+    : responseDialect;
   const adapter = resolved.adapter;
   const routeModel = typeof body.model === 'string' ? body.model : undefined;
   const pricing = routeModel ? pricingFor(resolved.definition, routeModel) : undefined;
@@ -566,7 +639,7 @@ async function forwardToProvider(
     try {
       if (attempt > 0) {
         const delay = getRetryDelay(attempt - 1);
-        console.log(`[proxy] Retry attempt ${attempt}/${MAX_RETRIES} after ${delay}ms`);
+        log(`[proxy] Retry attempt ${attempt}/${MAX_RETRIES} after ${delay}ms`);
         await new Promise(resolve => setTimeout(resolve, delay));
       }
 
@@ -628,9 +701,11 @@ async function forwardToProvider(
           'Access-Control-Allow-Origin': '*',
         });
 
-        if (translateResponse_toAnthropic) {
-          // OpenAI SSE → Anthropic SSE translation needed
-          const transformer = new AnthropicStreamTransformer(originalModel);
+        if (dialect === 'anthropic' || dialect === 'responses') {
+          // OpenAI SSE → intake-dialect SSE translation needed
+          const transformer = dialect === 'responses'
+            ? new ChatToResponsesStream(originalModel)
+            : new AnthropicStreamTransformer(originalModel);
           const keepaliveStream = createKeepaliveStream(transformer);
 
           if (providerRes.body) {
@@ -723,10 +798,14 @@ async function forwardToProvider(
             stream: false,
           });
         }
-        if (translateResponse_toAnthropic) {
+        if (dialect === 'anthropic') {
           const anthropicResponse = translateResponse(providerJson, originalModel);
           res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
           res.end(JSON.stringify(anthropicResponse));
+        } else if (dialect === 'responses') {
+          const responsesResponse = chatToResponsesResponse(providerJson as Record<string, unknown>, originalModel);
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+          res.end(JSON.stringify(responsesResponse));
         } else {
           res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
           res.end(JSON.stringify(providerJson));
@@ -816,29 +895,40 @@ function resolveEnvVar(val: string | undefined): string | undefined {
 
 // ── Start server ──
 
+server.on('error', (err: NodeJS.ErrnoException) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(`[router] Port ${PORT} is already in use. Stop the other listener or point defaults.port elsewhere.`);
+  } else {
+    console.error(`[router] Failed to bind port ${PORT}: ${err.message}`);
+  }
+  process.exit(1);
+});
+
 server.listen(PORT, () => {
-  console.log(`\n╔══════════════════════════════════════════════╗`);
-  console.log(`║   Universal Provider Router                  ║`);
-  console.log(`║   Port: ${PORT}                              ║`);
-  console.log(`║   Providers: ${Object.keys(routerCfg.providers).length} configured           ║`);
+  const boundPort = (server.address() as { port: number }).port;
+  log(`\n╔══════════════════════════════════════════════╗`);
+  log(`║   Universal Provider Router                  ║`);
+  log(`║   Port: ${boundPort}                              ║`);
+  log(`║   Providers: ${Object.keys(routerCfg.providers).length} configured           ║`);
   for (const [name, def] of Object.entries(routerCfg.providers)) {
     const icon = (def as ProviderDefinition).icon || '•';
-    console.log(`║     ${icon} ${name.padEnd(14)} → ${def.base_url}`);
+    log(`║     ${icon} ${name.padEnd(14)} → ${def.base_url}`);
   }
-  console.log(`║   Active: ${routerCfg.active_provider}                      ║`);
-  console.log(`╚══════════════════════════════════════════════╝\n`);
-  console.log(`[router] Endpoints:`);
-  console.log(`  GET  /health`);
-  console.log(`  GET  /v1/models`);
-  console.log(`  POST /v1/chat/completions  ← OpenCode, Hermes, pi-agent`);
-  console.log(`  POST /v1/messages          ← Claude Code`);
-  console.log(`  POST /v1/messages/count_tokens`);
+  log(`║   Active: ${routerCfg.active_provider}                      ║`);
+  log(`╚══════════════════════════════════════════════╝\n`);
+  log(`[router] Endpoints:`);
+  log(`  GET  /health`);
+  log(`  GET  /v1/models`);
+  log(`  POST /v1/chat/completions  ← OpenCode, Hermes, pi-agent`);
+  log(`  POST /v1/messages          ← Claude Code`);
+  log(`  POST /v1/messages/count_tokens`);
+  log(`  POST /v1/responses         ← Codex (OpenAI Responses API)`);
 });
 
 function shutdown(signal: string) {
-  console.log(`\n[router] Received ${signal}, shutting down...`);
+  log(`\n[router] Received ${signal}, shutting down...`);
   server.close(() => {
-    console.log('[router] Server closed');
+    log('[router] Server closed');
     process.exit(0);
   });
   setTimeout(() => {

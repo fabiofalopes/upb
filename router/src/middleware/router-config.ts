@@ -6,6 +6,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
+import { log } from '../utils/log.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -81,7 +82,7 @@ export function loadRouterConfig(): RouterConfig {
   // UPB_* to pin a single provider+model per proxy instance. Only when no
   // UPB_* override is present do we fall through to YAML discovery.
   if (process.env.UPB_PROVIDER || process.env.UPB_BASE_URL) {
-    console.log(`[config] Using env-var config (UPB_PROVIDER=${process.env.UPB_PROVIDER || 'unset'})`);
+    log(`[config] Using env-var config (UPB_PROVIDER=${process.env.UPB_PROVIDER || 'unset'})`);
     cachedConfig = buildFromEnv();
     return cachedConfig;
   }
@@ -106,7 +107,7 @@ export function loadRouterConfig(): RouterConfig {
         });
         const parsed = YAML.parse(resolved) as Partial<RouterConfig>;
         cachedConfig = mergeWithDefaults(parsed, p);
-        console.log(`[config] Loaded router config from ${p} (${Object.keys(cachedConfig.providers).length} providers)`);
+        log(`[config] Loaded router config from ${p} (${Object.keys(cachedConfig.providers).length} providers)`);
         return cachedConfig!;
       } catch (err) {
         console.error(`[config] Error loading ${p}:`, (err as Error).message);

@@ -46,15 +46,11 @@ test('429 quarantines provider A; the next request fails over to provider B', as
   const dir = mkdtempSync(join(tmpdir(), 'upb-failover-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  // pick a free port for the router (bind, read, release — tiny race, fine here)
-  const probe = http.createServer();
-  await listen(probe);
-  const routerPort = probe.address().port;
-  await close(probe);
+  // pick a free port for the router: port 0 → OS assigns, read back after bind (no probe race)
 
   writeFileSync(join(dir, 'routes.yaml'), `version: 1
 defaults:
-  port: ${routerPort}
+  port: 0
   retries: 0
 providers:
   mock-a:
@@ -91,16 +87,14 @@ active_provider: mock-a
   const { server } = await import('../dist/index.js');
   t.after(() => new Promise((resolve) => server.close(resolve)));
 
+  // port 0 → the OS assigned a free one; read it back from the bound server
+  const routerPort = await new Promise((resolve, reject) => {
+    if (server.listening) return resolve(server.address().port);
+    server.once('listening', () => resolve(server.address().port));
+    setTimeout(() => reject(new Error('router never listened')), 5000).unref();
+  });
+
   const base = `http://127.0.0.1:${routerPort}`;
-  let up = false;
-  for (let i = 0; i < 50 && !up; i++) {
-    try {
-      const r = await fetch(`${base}/health`);
-      if (r.ok) up = true;
-    } catch { /* not listening yet */ }
-    if (!up) await new Promise((r) => setTimeout(r, 100));
-  }
-  assert.equal(up, true, 'router became healthy');
 
   // Request 1: routes to mock-a (active provider), eats the 429, gets marked
   const first = await fetch(`${base}/v1/chat/completions`, {
