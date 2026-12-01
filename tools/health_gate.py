@@ -580,8 +580,15 @@ def apply_gate(gate, dry_run=False):
             new_models = {}
             note = "all models dead → emptied"
         else:
-            new_models = {m: {} for m in g["selectable"]}
+            # busy (429) models stay selectable: a rate-limited model is
+            # usually fine, and dropping it would empty a provider whose
+            # only failure is a transient throttle — exactly the zai case.
+            kept = list(dict.fromkeys(
+                list(g["selectable"]) + list(g.get("busy") or [])))
+            new_models = {m: {} for m in kept}
             note = f"{len(g['selectable'])} selectable, {len(g['greyed'])} greyed"
+            if g.get("busy"):
+                note += f", {len(g['busy'])} busy kept"
         if new_models != (entry.get("models") or {}):
             entry["models"] = new_models
             changes.append(f"{slug}: {note}")
