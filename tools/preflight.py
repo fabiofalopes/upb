@@ -162,6 +162,29 @@ def cred_candidates(provider):
         base, key = static[provider]
         if key:
             out.append((base, key, "env"))
+    # aux/fallback entries reference custom providers as "custom:NAME";
+    # their base_url + api_key live in the custom_providers entry itself.
+    if not out:
+        cfg = _load_yaml_file(CONFIG) or {}
+        for e in (cfg.get("custom_providers") or []):
+            if isinstance(e, dict) and provider in (
+                    f"custom:{e.get('name')}", e.get("name")):
+                if e.get("base_url") and e.get("api_key"):
+                    out.append((e["base_url"], e["api_key"],
+                                f"config:{e.get('name')}"))
+                break
+        # the new-style providers: block carries base_url but usually no
+        # api_key — the credential lives in the pool for the same provider.
+        if not out:
+            e = (cfg.get("providers") or {}).get(provider)
+            if isinstance(e, dict) and e.get("base_url"):
+                key = e.get("api_key") or ""
+                if not key:
+                    for c in credentials_for(provider):
+                        key = c.get("key") or ""
+                        if key:
+                            break
+                out.append((e["base_url"], key, f"providers:{provider}"))
     return out
 
 
