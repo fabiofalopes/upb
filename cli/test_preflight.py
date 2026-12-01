@@ -12,6 +12,7 @@ Run:  python3 cli/test_preflight.py
 import json
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -20,6 +21,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 
 import entitlement  # noqa: E402
 import preflight  # noqa: E402
+
+
+def _installed_hermes(aux_tasks):
+    """Stub the installed Hermes' DEFAULT_CONFIG import.
+
+    known_auxiliary_tasks() reads the live install to learn which aux tasks
+    exist — a set that changes between Hermes versions. A test asserting
+    against the real install breaks the moment Hermes drops a task (exactly
+    the skills_hub drift this stub fixed). Pin the install, not the world.
+    """
+    mod = types.ModuleType("hermes_cli.config_defaults")
+    mod.DEFAULT_CONFIG = {"auxiliary": {t: {"provider": "x", "model": "m"}
+                                       for t in aux_tasks}}
+    pkg = types.ModuleType("hermes_cli")
+    pkg.__path__ = []
+    return mock.patch.dict(sys.modules,
+                           {"hermes_cli": pkg, "hermes_cli.config_defaults": mod})
 
 
 class TestCredentialResolution(unittest.TestCase):
@@ -106,7 +124,8 @@ class TestStaleAuxiliaryBlocks(unittest.TestCase):
                     "web_extract": {"provider": "commandcode", "model": "m"},
                     "session_search": {"provider": "commandcode", "model": "m"},
                     "not_a_task_at_all": {"provider": "zai", "model": "m"},
-                }}):
+                }}), _installed_hermes(["vision", "compression", "mcp",
+                                        "approval", "curator", "title_generation"]):
             known, stale = preflight.known_auxiliary_tasks()
         self.assertIn("web_extract", stale)
         self.assertIn("session_search", stale)
@@ -115,16 +134,11 @@ class TestStaleAuxiliaryBlocks(unittest.TestCase):
         self.assertNotIn("compression", stale)
 
     def test_live_tasks_are_not_flagged(self):
+        live = ["vision", "compression", "mcp", "approval", "curator",
+                "skills_hub", "title_generation"]
         with mock.patch.object(preflight, "load_cfg", return_value={
-                "auxiliary": {
-                    "vision": {"provider": "commandcode", "model": "m"},
-                    "compression": {"provider": "zai", "model": "m"},
-                    "mcp": {"provider": "zai", "model": "m"},
-                    "approval": {"provider": "zai", "model": "m"},
-                    "curator": {"provider": "zai", "model": "m"},
-                    "skills_hub": {"provider": "zai", "model": "m"},
-                    "title_generation": {"provider": "zai", "model": "m"},
-                }}):
+                "auxiliary": {t: {"provider": "zai", "model": "m"}
+                              for t in live}}), _installed_hermes(live):
             known, stale = preflight.known_auxiliary_tasks()
         self.assertEqual(stale, [])
         self.assertTrue(known)
