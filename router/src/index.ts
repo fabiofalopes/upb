@@ -20,11 +20,12 @@ import { AnthropicStreamTransformer, createKeepaliveStream } from './utils/strea
 import { responsesRequestToChat, chatToResponsesResponse, ChatToResponsesStream } from './utils/responses.js';
 import { getAdapter, listAdapters } from './adapters/registry.js';
 import { classifyFailure, shouldRetry, getRetryDelay, FailoverReason } from './utils/errors.js';
-import { listGatewayModels, gatewayClassEntries } from './utils/gateway.js';
+import { listGatewayModels, gatewayClassEntries, gatewayAutoEntry } from './utils/gateway.js';
 import { logUsage, extractUsage, extractUsageFromSSE, computeCostUsd, aggregateUsage } from './utils/usage-logger.js';
 import { CooldownRegistry, DEFAULT_COOLDOWN_SECONDS, ProviderQuarantinedError } from './utils/cooldown.js';
 import { mergeProviderHeaders } from './utils/headers.js';
 import { log } from './utils/log.js';
+import { classifyRequest, sessionOf, SessionPins, classifierEnabled, AUTO_CLASS } from './utils/classifier.js';
 import type { AnthropicRequest } from './types/anthropic.js';
 import type { ProviderAdapter } from './adapters/types.js';
 import type { ModelPricing } from './middleware/router-config.js';
@@ -51,6 +52,10 @@ for (const [name, def] of Object.entries(routerCfg.providers)) {
 }
 const cooldown = new CooldownRegistry(DEFAULT_COOLDOWN_SECONDS, cooldownOverrides);
 
+// ── L3 selection: auto-class classifier + session pins ──
+
+const sessionPins = new SessionPins(routerCfg.classifier?.pin_ttl_seconds);
+
 // ── Provider Resolution ──
 
 interface ResolvedProvider {
@@ -58,6 +63,7 @@ interface ResolvedProvider {
   definition: ProviderDefinition;
   adapter: ProviderAdapter;
   model: string; // the actual model name to send to the provider
+  classMembers?: ResolvedProvider[]; // live chain members, winner first (class routing)
 }
 
 // ── Capability classes ──
@@ -77,7 +83,7 @@ function resolveClassChain(className: string): ResolvedProvider {
       (known.length ? ` — known classes: ${known.join(', ')}` : ' — no classes block in routes.yaml'),
     );
   }
-  let live: ResolvedProvider | null = null;
+  let live: ResolvedProvider[] = [];
   let firstResolved: ResolvedProvider | null = null;
   let quarantined = 0;
   for (const id of ids) {
@@ -93,9 +99,9 @@ function resolveClassChain(className: string): ResolvedProvider {
     }
     if (!firstResolved) firstResolved = member;
     if (cooldown.isQuarantined(member.name)) { quarantined++; continue; }
-    if (!live) live = member;
+    live.push(member);
   }
-  if (live) return live;
+  if (live.length) return { ...live[0], classMembers: live };
   if (quarantined && firstResolved) {
     // every resolvable member is in cooldown — the 503 shape clients expect
     throw new ProviderQuarantinedError(
@@ -217,6 +223,45 @@ function enforceCooldown(resolved: ResolvedProvider): ResolvedProvider {
   throw new ProviderQuarantinedError(resolved.name, cooldown.remainingSeconds(resolved.name), resolved.model);
 }
 
+// Model resolution for a request. Everything funnels through here: plain ids
+// and explicit class/<name> go straight to the resolver; "class/auto" asks
+// the classifier to pick the class, honouring (and updating) the session pin
+// so a session stays cache-warm on its first-turn pick.
+function resolveIntakeModel(
+  req: http.IncomingMessage,
+  model: string,
+  body: Record<string, unknown>,
+): ResolvedProvider {
+  if (model !== AUTO_CLASS || !classifierEnabled(routerCfg)) {
+    return enforceCooldown(resolveProvider(model));
+  }
+  const sid = sessionOf(req.headers);
+  const pin = sid ? sessionPins.get(sid) : null;
+  let className: string;
+  let cause: string;
+  if (pin && routerCfg.classes?.[pin.className]) {
+    className = pin.className;
+    cause = 'pin';
+  } else {
+    const decision = classifyRequest(body, routerCfg.classifier, routerCfg.classes || {});
+    if (!routerCfg.classes?.[decision.className]) {
+      throw new Error(
+        `classifier picked '${decision.className}' (${decision.cause}) but no such class exists in routes.yaml`);
+    }
+    className = decision.className;
+    cause = decision.cause;
+  }
+  let resolved = enforceCooldown(resolveProvider(`class/${className}`));
+  // honour the pinned provider while it is still a live chain member —
+  // a quarantined pin re-resolves to the next member automatically
+  if (pin && resolved.classMembers?.some(m => m.name === pin.provider)) {
+    resolved = resolved.classMembers.find(m => m.name === pin.provider)!;
+  }
+  if (sid) sessionPins.set(sid, className, resolved.name);
+  log(`[classifier] class/auto → class/${className} → ${resolved.name}/${resolved.model} (${cause})`);
+  return resolved;
+}
+
 function getAdapterForProvider(name: string, def: ProviderDefinition): ProviderAdapter {
   // Built-in adapters
   const known: Record<string, Partial<ProviderAdapter>> = {
@@ -301,6 +346,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       limit = Number(new URLSearchParams(req.url.slice(q + 1)).get('limit')) || 0;
     }
     let models = [...listGatewayModels(routerCfg.providers), ...gatewayClassEntries(routerCfg.classes)];
+    if (classifierEnabled(routerCfg)) models.push(gatewayAutoEntry());
     if (limit > 0) models = models.slice(0, limit);
 
     res.writeHead(200, {
@@ -368,7 +414,7 @@ async function handleOpenAIRequest(req: http.IncomingMessage, res: http.ServerRe
   // Resolve provider
   let resolved: ResolvedProvider;
   try {
-    resolved = enforceCooldown(resolveProvider(model));
+    resolved = resolveIntakeModel(req, model, body);
   } catch (err) {
     const quarantined = err instanceof ProviderQuarantinedError;
     res.writeHead(quarantined ? 503 : 502, { 'Content-Type': 'application/json' });
@@ -428,7 +474,7 @@ async function handleResponsesRequest(req: http.IncomingMessage, res: http.Serve
   // Resolve provider
   let resolved: ResolvedProvider;
   try {
-    resolved = enforceCooldown(resolveProvider(model));
+    resolved = resolveIntakeModel(req, model, chatBody);
   } catch (err) {
     const quarantined = err instanceof ProviderQuarantinedError;
     res.writeHead(quarantined ? 503 : 502, { 'Content-Type': 'application/json' });
@@ -491,7 +537,7 @@ async function handleAnthropicRequest(req: http.IncomingMessage, res: http.Serve
   // Resolve provider from model name
   let resolved: ResolvedProvider;
   try {
-    resolved = enforceCooldown(resolveProvider(body.model));
+    resolved = resolveIntakeModel(req, body.model, body);
   } catch (err) {
     const quarantined = err instanceof ProviderQuarantinedError;
     res.writeHead(quarantined ? 503 : 502, { 'Content-Type': 'application/json' });

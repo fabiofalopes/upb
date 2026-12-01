@@ -7,6 +7,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import { log } from '../utils/log.js';
+import type { ClassifierConfig } from '../utils/classifier.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -57,6 +58,9 @@ export interface RouterConfig {
   // Classes are stable, ids are not — harnesses pin the class, churn only
   // rewrites the chain.
   classes?: Record<string, string[]>;
+  // L3 selection: the heuristic classifier behind model "class/auto" and
+  // the session pin that keeps a session cache-warm on its first-turn pick.
+  classifier?: ClassifierConfig;
 }
 
 const DEFAULT_CONFIG: RouterConfig = {
@@ -137,6 +141,7 @@ function mergeWithDefaults(parsed: Partial<RouterConfig>, _sourcePath: string): 
     providers: (parsed.providers || {}) as Record<string, ProviderDefinition>,
     active_provider: parsed.active_provider || DEFAULT_CONFIG.active_provider,
     classes: parsed.classes,
+    classifier: parsed.classifier,
   };
 }
 

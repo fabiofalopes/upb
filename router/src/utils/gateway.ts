@@ -50,6 +50,19 @@ export function listGatewayModels(
   return models;
 }
 
+// The auto-class entry: model "class/auto" asks the router's classifier to
+// pick the class per request. Listed only when the classifier is enabled.
+export function gatewayAutoEntry(now: number = Math.floor(Date.now() / 1000)): GatewayModelEntry {
+  return {
+    id: 'class/auto',
+    object: 'model',
+    created: now,
+    owned_by: 'upb',
+    display_name: 'auto',
+    description: 'capability class picked per request by the heuristic classifier (pin per x-upb-session)',
+  };
+}
+
 // Capability classes are router-level routes: a stable name over an ordered
 // chain of provider/model ids. Listed so harnesses can discover and pin the
 // class; the chain itself lives in routes.yaml (`upb resolve --emit` owns it).
