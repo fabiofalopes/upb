@@ -13,6 +13,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import yaml
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
@@ -410,6 +412,105 @@ class TestRegistryBuild(unittest.TestCase):
         chain2, _ = upb.resolve_slot_chain(reg2, {}, "coding.fast")
         self.assertEqual([c["binding"] for c in chain2], ["zai/glm-5.3:20261201"])
         self.assertEqual(chain2[0]["canonical"], chain1[0]["canonical"])
+
+
+class TestEmitClasses(unittest.TestCase):
+    """`upb resolve --emit`: the resolver feeds the router's class chains.
+
+    Marker surgery on routes.yaml — everything outside the block survives
+    byte-for-byte, emit is idempotent, and a hand-written classes: outside
+    the markers is refused rather than silently duplicated."""
+
+    def _reg(self):
+        return {
+            "providers": {
+                "a": {"enabled": True, "routable": True, "priority": 10},
+                "b": {"enabled": True, "routable": True, "priority": 20},
+                "c": {"enabled": False, "routable": False, "priority": 5},
+            },
+            "models": {
+                "vendor/cheap": {"capabilities": {"tools": True},
+                                 "context_window": 1000},
+                "vendor/rich": {"capabilities": {"tools": True, "reasoning": True},
+                                "context_window": 200000},
+            },
+            "bindings": {
+                "a/cheap": {"provider": "a", "model_id": "cheap",
+                            "canonical": "vendor/cheap", "status": "active",
+                            "price": {"input_per_1m": 0.5, "output_per_1m": 1.0}},
+                "b/cheap": {"provider": "b", "model_id": "cheap",
+                            "canonical": "vendor/cheap", "status": "active",
+                            "price": {"input_per_1m": 2.0, "output_per_1m": 5.0}},
+                "b/rich": {"provider": "b", "model_id": "rich",
+                            "canonical": "vendor/rich", "status": "active",
+                            "price": {"input_per_1m": 1.0, "output_per_1m": 2.0}},
+            },
+            "slots": {
+                "primary.coding": {
+                    "require": {"capability": "tools"},
+                    "cost_ceiling_per_1m": 3.0,
+                    "prefer": ["vendor/cheap"],
+                    "fallback": ["vendor/rich"],
+                }
+            },
+        }
+
+    def _emit(self, routes_text, routes_providers, reg=None):
+        with tempfile.TemporaryDirectory() as d:
+            routes = Path(d) / "routes.yaml"
+            routes.write_text(routes_text)
+            regp = Path(d) / "registry.yaml"
+            upb.write_registry(reg or self._reg(), regp)
+            old_c, old_r = upb.CONFIG_PATH, upb.REGISTRY_PATH
+            upb.CONFIG_PATH, upb.REGISTRY_PATH = routes, regp
+            try:
+                result = upb.emit_classes_block({"providers": routes_providers})
+            finally:
+                upb.CONFIG_PATH, upb.REGISTRY_PATH = old_c, old_r
+            return result, routes.read_text()
+
+    def test_emit_appends_the_block_and_preserves_the_rest(self):
+        cfgp = {"a": {}, "b": {}}
+        (wrote, block, skipped), text = self._emit(
+            "version: 1\n# my precious comment\nproviders:\n"
+            "  a: {base_url: 'http://a/v1'}\n  b: {base_url: 'http://b/v1'}\n",
+            cfgp)
+        self.assertTrue(wrote)
+        self.assertEqual(skipped, [])
+        self.assertIn("# my precious comment", text)
+        self.assertIn("classes:begin", text)
+        self.assertIn("  primary.coding:\n    - a/cheap\n    - b/cheap\n    - b/rich\n",
+                      text)
+        self.assertTrue(text.rstrip("\n").endswith("classes:end ──"))
+        # the block is valid YAML and the router's expected shape
+        parsed = yaml.safe_load(text)
+        self.assertEqual(parsed["classes"]["primary.coding"],
+                         ["a/cheap", "b/cheap", "b/rich"])
+
+    def test_emit_is_idempotent(self):
+        routes_text = ("version: 1\nproviders:\n"
+                       "  a: {base_url: 'http://a/v1'}\n  b: {base_url: 'http://b/v1'}\n")
+        (wrote1, _, _), text1 = self._emit(routes_text, {"a": {}, "b": {}})
+        self.assertTrue(wrote1)
+        (wrote2, _, _), text2 = self._emit(text1, {"a": {}, "b": {}})
+        self.assertFalse(wrote2, "second emit must be a no-op")
+        self.assertEqual(text1, text2)
+
+    def test_members_without_a_routes_provider_are_skipped(self):
+        (wrote, block, skipped), text = self._emit(
+            "version: 1\nproviders:\n  a: {base_url: 'http://a/v1'}\n",
+            {"a": {}})
+        self.assertTrue(wrote)
+        self.assertIn("b/cheap — provider not in routes.yaml", skipped)
+        self.assertIn("b/rich — provider not in routes.yaml", skipped)
+        parsed = yaml.safe_load(text)
+        self.assertEqual(parsed["classes"]["primary.coding"], ["a/cheap"])
+
+    def test_hand_written_classes_outside_markers_is_refused(self):
+        routes_text = ("version: 1\nclasses:\n  mine: [a/cheap]\nproviders:\n"
+                       "  a: {base_url: 'http://a/v1'}\n  b: {base_url: 'http://b/v1'}\n")
+        with self.assertRaises(SystemExit):
+            self._emit(routes_text, {"a": {}, "b": {}})
 
 
 class TestCliSmoke(unittest.TestCase):
