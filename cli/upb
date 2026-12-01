@@ -20,6 +20,7 @@
 #   upb doctor                      config, keys, ports, binaries, hygiene
 #   upb registry build|show|validate|resolve|slots|drift
 #                                   canonical model registry (models/bindings/slots)
+#   upb resolve CLASS [--json]      capability class → binding chain (winner + ladder)
 #   upb snapshot [--label L]        record what was running right now
 #
 # Providers with `catalog: live` discover models from /v1/models at runtime;
@@ -46,6 +47,7 @@ Usage:
   upb doctor                      config, keys, ports, binaries, hygiene
   upb registry build|show|validate|resolve|slots|drift
                                  canonical model registry (models/bindings/slots)
+  upb resolve CLASS [--json]      capability class → binding chain
   upb snapshot [--label L]        record what was running right now
 
 Providers with `catalog: live` discover models from /v1/models at runtime;
@@ -1527,6 +1529,34 @@ def load_registry():
     return {"schema_version": 1, "providers": {}, "models": {}, "bindings": {}, "slots": {}}
 
 
+def _family_canonical(prev_bindings, pname, model):
+    """Canonical carryover across id churn within a family (same provider).
+
+    A version-stamped rename (glm-5.3 → glm-5.3:20261201) that models.dev has
+    not ingested yet would otherwise mint a provider-scoped pseudo-canonical,
+    dropping the binding out of every slot that references the real one. The
+    previous binding of the same family still knows the identity.
+    """
+    fam = _id_family(model)
+    cands = []
+    for bk, b in prev_bindings.items():
+        if b.get("provider") != pname:
+            continue
+        if _id_family(b.get("model_id") or "") != fam:
+            continue
+        canon = b.get("canonical")
+        if not canon:
+            continue
+        cands.append((b.get("status") == "deprecated",
+                      b.get("observed", {}).get("last_seen_at") or "",
+                      bk, canon))
+    if not cands:
+        return None
+    live = [c for c in cands if not c[0]] or cands
+    live.sort(key=lambda t: t[1], reverse=True)  # newest sighting first
+    return live[0][3]
+
+
 def build_registry(cfg, mdev=None, live_catalogs=None):
     """Merge routes.yaml + models.dev (+ live catalog observations) into a registry.
 
@@ -1591,6 +1621,7 @@ def build_registry(cfg, mdev=None, live_catalogs=None):
             gcanon = (mdev_m or {}).get("_canonical_override")
             canonical = (gcanon or canonical_of(mdev_m)
                          or (prev_bindings.get(bkey) or {}).get("canonical")
+                         or _family_canonical(prev_bindings, pname, model)
                          or f"{pname}/{model}")
 
             # ── canonical model entry ──
@@ -1764,54 +1795,78 @@ def _within_ceiling(price, ceiling, applies_to="input"):
     return True
 
 
+def resolve_slot_chain(reg, cfg, slot_name):
+    """Resolve an intent slot to an ordered chain of live bindings.
+
+    Walks prefer then fallback; every binding that satisfies the contract,
+    across all providers, joins the chain — ranked by status, then provider
+    priority. The first entry is the winner; the rest are the failover ladder
+    the router walks on failure. Rejections say why each candidate dropped.
+    """
+    slots = reg.get("slots") or {}
+    slot = slots.get(slot_name)
+    if not slot:
+        return [], {"error": f"unknown slot '{slot_name}'", "known": sorted(slots)}
+    require = slot.get("require") or {}
+    ceiling = slot.get("cost_ceiling_per_1m")
+    applies_to = slot.get("cost_ceiling_applies_to", "input")
+    bindings = reg.get("bindings") or {}
+    models = reg.get("models") or {}
+    providers = reg.get("providers") or {}
+
+    chain, seen, rejections = [], set(), []
+    for tier in ("prefer", "fallback"):
+        for ref in slot.get(tier) or []:
+            cands = [(bk, b) for bk, b in bindings.items()
+                     if b.get("canonical") == ref or bk == ref]
+            scored = []
+            for bk, b in cands:
+                prov = providers.get(b.get("provider")) or {}
+                if prov.get("routable") is False:
+                    rejections.append(f"{bk}: provider not routable"); continue
+                if b.get("status") == "deprecated":
+                    rejections.append(f"{bk}: binding deprecated"); continue
+                if not _meets_require(models.get(b.get("canonical")) or {}, require):
+                    rejections.append(f"{bk}: contract not met ({ref})"); continue
+                if not _within_ceiling(b.get("price") or {}, ceiling, applies_to):
+                    rejections.append(f"{bk}: over cost ceiling"); continue
+                scored.append((STATUS_RANK.get(b.get("status"), 2),
+                               prov.get("priority", 50), bk, b, tier, ref))
+            scored.sort(key=lambda t: (t[0], t[1], t[2]))
+            for _rank, _prio, bk, b, t, ref in scored:
+                if bk in seen:
+                    continue
+                seen.add(bk)
+                chain.append({"binding": bk, "tier": t, "reference": ref,
+                              "provider": b.get("provider"),
+                              "model_id": b.get("model_id"),
+                              "canonical": b.get("canonical"),
+                              "status": b.get("status")})
+    return chain, {"slot": slot_name, "chain": chain, "rejections": rejections}
+
+
 def resolve_slot(reg, cfg, slot_name):
-    """Resolve an intent slot to a concrete binding key.
+    """Single-winner view of resolve_slot_chain (compat surface).
 
     A slot names canonical models (or bindings) in preference order. This picks
     the best provider that actually serves one of them right now: enabled,
     not deprecated, contract satisfied, price under the ceiling, key present.
     """
-    slots = reg.get("slots") or {}
-    slot = slots.get(slot_name)
-    if not slot:
-        return None, {"error": f"unknown slot '{slot_name}'", "known": sorted(slots)}
-    require = slot.get("require") or {}
-    ceiling = slot.get("cost_ceiling_per_1m")
-    bindings = reg.get("bindings") or {}
-    models = reg.get("models") or {}
-    providers = reg.get("providers") or {}
-
-    for tier in ("prefer", "fallback"):
-        for ref in slot.get(tier) or []:
-            cands = [(bk, b) for bk, b in bindings.items()
-                     if b.get("canonical") == ref or bk == ref]
-            if not cands:
-                continue
-            scored = []
-            for bk, b in cands:
-                prov = providers.get(b.get("provider")) or {}
-                if prov.get("routable") is False:
-                    continue
-                if b.get("status") == "deprecated":
-                    continue
-                if not _meets_require(models.get(b.get("canonical")) or {}, require):
-                    continue
-                if not _within_ceiling(b.get("price") or {}, ceiling,
-                                       slot.get("cost_ceiling_applies_to", "input")):
-                    continue
-                scored.append((STATUS_RANK.get(b.get("status"), 2),
-                               prov.get("priority", 50), bk, b))
-            if scored:
-                scored.sort(key=lambda t: (t[0], t[1], t[2]))
-                rank, _prio, bk, b = scored[0]
-                return bk, {
-                    "slot": slot_name, "tier": tier, "reference": ref,
-                    "provider": b.get("provider"), "model_id": b.get("model_id"),
-                    "canonical": b.get("canonical"), "status": b.get("status"),
-                    "considered": [s[2] for s in scored],
-                }
-    return None, {"error": "no binding satisfies the slot", "slot": slot_name,
-                  "prefer": slot.get("prefer") or [], "fallback": slot.get("fallback") or []}
+    chain, info = resolve_slot_chain(reg, cfg, slot_name)
+    if not chain:
+        if "error" in info:
+            return None, info
+        slot = (reg.get("slots") or {}).get(slot_name) or {}
+        return None, {"error": "no binding satisfies the slot", "slot": slot_name,
+                      "prefer": slot.get("prefer") or [],
+                      "fallback": slot.get("fallback") or []}
+    head = chain[0]
+    return head["binding"], {
+        "slot": slot_name, "tier": head["tier"], "reference": head["reference"],
+        "provider": head["provider"], "model_id": head["model_id"],
+        "canonical": head["canonical"], "status": head["status"],
+        "considered": [c["binding"] for c in chain],
+    }
 
 
 # ── validation ──────────────────────────────────────────────────────────
@@ -2244,6 +2299,35 @@ def cmd_registry(cfg, args):
     die(f"unknown registry action '{action}'", 2)
 
 
+def cmd_resolve(cfg, args):
+    """`upb resolve CLASS` — the capability-class answer across providers.
+
+    Prints the ordered binding chain a harness or the router should walk:
+    winner first, then the failover ladder. Rejections explain every dropped
+    candidate, so "why am I not on X" is one command away.
+    """
+    reg = load_registry()
+    chain, info = resolve_slot_chain(reg, cfg, args.klass)
+    if args.json:
+        out = {"class": args.klass}
+        if chain:
+            out.update({"winner": chain[0]["binding"], "chain": chain,
+                        "rejections": info.get("rejections") or []})
+        else:
+            out.update(info)  # unknown slot / unsatisfiable, with reasons
+        print(json.dumps(out, indent=2))
+        return 0 if chain else 3
+    if not chain:
+        die(f"class '{args.klass}' unresolved: {info.get('error')}", 3)
+    print(f"{args.klass} → {chain[0]['binding']}")
+    for c in chain:
+        print(f"  {c['tier']:8} {c['binding']:44} "
+              f"[{c['status']}] canonical {c['canonical']}")
+    for r in info.get("rejections") or []:
+        print(f"  rejected: {r}")
+    return 0
+
+
 def cmd_snapshot(cfg, args):
     prev = latest_snapshot()
     path, snap = take_snapshot(cfg, label=args.label)
@@ -2324,6 +2408,16 @@ def main():
     p_sync.add_argument("--no-discover", action="store_true",
                         help="skip the new-model discovery check")
     sub.add_parser("env")
+    p_resolve = sub.add_parser(
+        "resolve", help="resolve a capability class to a binding chain",
+        description="The class layer above model ids: resolve CLASS (a slot in "
+                    "registry.yaml — e.g. coding.fast) to the ordered chain of "
+                    "live bindings across providers. Winner first, failover "
+                    "ladder after it, rejections for every dropped candidate. "
+                    "Classes are stable, ids are not — this is what a harness "
+                    "should ask for, and what the router walks on failure.")
+    p_resolve.add_argument("klass", help="class (slot) name, e.g. coding.fast")
+    p_resolve.add_argument("--json", action="store_true")
 
     p_reg = sub.add_parser(
         "registry",
@@ -2385,7 +2479,7 @@ def main():
     handlers = {"list": cmd_list, "models": cmd_models, "verify": cmd_verify,
                 "status": cmd_status, "run": cmd_run, "stop": cmd_stop,
                 "default": cmd_default, "doctor": cmd_doctor, "sync": cmd_sync,
-                "env": cmd_env, "registry": cmd_registry, "snapshot": cmd_snapshot}
+                "env": cmd_env, "resolve": cmd_resolve, "registry": cmd_registry, "snapshot": cmd_snapshot}
     # `upb` with no subcommand behaves like `upb list`
     if args.cmd is None:
         args.all = False

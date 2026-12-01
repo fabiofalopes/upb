@@ -128,6 +128,38 @@ class TestSlotResolution(unittest.TestCase):
         self.assertEqual(bk, "a/cheap")
         self.assertEqual(info["tier"], "prefer")
 
+    def test_chain_spans_providers_in_preference_order(self):
+        """The resolver answers across providers: winner + failover ladder."""
+        reg = self._reg()
+        chain, info = upb.resolve_slot_chain(reg, {}, "primary.coding")
+        self.assertEqual([c["binding"] for c in chain],
+                         ["a/cheap", "b/cheap", "b/rich"])
+        self.assertEqual([c["tier"] for c in chain],
+                         ["prefer", "prefer", "fallback"])
+        # the c/rich binding was dropped with a reason
+        self.assertTrue(any("c/rich" in r for r in info["rejections"]),
+                        info["rejections"])
+        # winner is the head of the chain — one resolver, two views
+        bk, _ = upb.resolve_slot(reg, {}, "primary.coding")
+        self.assertEqual(bk, chain[0]["binding"])
+
+    def test_chain_dedupes_and_reports_every_rejection(self):
+        reg = self._reg()
+        # both prefer candidates blow the ceiling → chain falls to fallback only
+        reg["bindings"]["a/cheap"]["price"] = {"input_per_1m": 99.0,
+                                               "output_per_1m": 99.0}
+        reg["bindings"]["b/cheap"]["price"] = {"input_per_1m": 99.0,
+                                               "output_per_1m": 99.0}
+        chain, info = upb.resolve_slot_chain(reg, {}, "primary.coding")
+        self.assertEqual([c["binding"] for c in chain], ["b/rich"])
+        self.assertTrue(any("a/cheap: over cost ceiling" in r for r in info["rejections"]))
+        self.assertTrue(any("b/cheap: over cost ceiling" in r for r in info["rejections"]))
+
+    def test_unknown_class_names_the_known_ones(self):
+        chain, info = upb.resolve_slot_chain(self._reg(), {}, "nope.fast")
+        self.assertEqual(chain, [])
+        self.assertIn("primary.coding", info["known"])
+
     def test_expensive_binding_falls_back(self):
         reg = self._reg()
         reg["bindings"]["a/cheap"]["price"] = {"input_per_1m": 99.0,
@@ -326,6 +358,58 @@ class TestRegistryBuild(unittest.TestCase):
         blob = str(reg)
         self.assertNotIn("SECRET_VAR_VALUE", blob)
         self.assertEqual(reg["providers"]["p"]["auth"]["var"], "SECRET_VAR")
+
+    def test_churn_fixture_same_class_new_id(self):
+        """THE churn fixture: a version-stamped id rename survives the rebuild
+        with the class (slot) untouched — same canonical, new binding id —
+        even when models.dev hasn't ingested the new stamp yet."""
+        def cfg_with(model_id):
+            return {"providers": {"zai": {
+                "label": "ZAI", "kind": "upb", "base_url": "https://zai/v1",
+                "enabled": True, "priority": 10,
+                "key": {"type": "env", "var": "K"},
+                "models": {model_id: {}}}}}
+
+        mdev = {"zai": {"name": "ZAI", "models": {
+            "glm-5.3": {"id": "glm-5.3", "name": "GLM 5.3", "family": "glm",
+                        "status": "ga", "canonical_model_id": "zhipuai/glm-5.3",
+                        "tool_call": True, "limit": {"context": 200000,
+                                                      "output": 32000}}}}}
+        slot = {"coding.fast": {
+            "require": {"capability": "tools"},
+            "prefer": ["zhipuai/glm-5.3"]}}
+
+        # v1: the provider serves glm-5.3
+        reg1 = upb.build_registry(cfg_with("glm-5.3"), mdev=mdev, live_catalogs=None)
+        reg1["slots"] = slot
+        chain1, _ = upb.resolve_slot_chain(reg1, {}, "coding.fast")
+        self.assertEqual([c["binding"] for c in chain1], ["zai/glm-5.3"])
+        self.assertEqual(chain1[0]["canonical"], "zhipuai/glm-5.3")
+
+        # the upstream renames the id (version stamp); models.dev LAGS — it
+        # still only knows the old id
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "registry.yaml"
+            upb.write_registry(reg1, path)
+            old = upb.REGISTRY_PATH
+            upb.REGISTRY_PATH = path
+            try:
+                reg2 = upb.build_registry(cfg_with("glm-5.3:20261201"),
+                                          mdev=mdev, live_catalogs=None)
+            finally:
+                upb.REGISTRY_PATH = old
+        reg2["slots"] = slot
+
+        # the old binding is gone; the new one carries the canonical forward
+        self.assertNotIn("zai/glm-5.3", reg2["bindings"])
+        carried = reg2["bindings"]["zai/glm-5.3:20261201"]
+        self.assertEqual(carried["canonical"], "zhipuai/glm-5.3",
+                         "family carryover must keep the identity stable")
+
+        # the class resolves to the NEW id — churn survived
+        chain2, _ = upb.resolve_slot_chain(reg2, {}, "coding.fast")
+        self.assertEqual([c["binding"] for c in chain2], ["zai/glm-5.3:20261201"])
+        self.assertEqual(chain2[0]["canonical"], chain1[0]["canonical"])
 
 
 class TestCliSmoke(unittest.TestCase):
