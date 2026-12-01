@@ -1,0 +1,124 @@
+# BLUEPRINT-2027 — UPB as the complete personal model command center
+
+**Written 2026-12-01.** Distills `docs/research/ROUTER-OF-ROUTERS.md` (2026-10-23),
+the 2026 routing-research wave, and the Mistral-education wiring session into one
+build plan: what UPB is, what it already has, what gets copied from whom, and the
+order it lands in. Decision gates stay in `ROADMAP.md`.
+
+## Thesis
+
+2027 is the year of agents: many harnesses (Hermes, OpenCode, Claude Code,
+Codex, ZCode, swarms) × many providers (API keys, subscription plans, local
+lanes). UPB is the single local spine between them: install once, point every
+harness at one endpoint, and providers become config lines. It knows what the
+plans entitle, survives catalog churn, routes by capability class, and shows
+cost — as a raw, small, tested codebase. **No platforms, no DBs, no UI
+servers: routes.yaml + CLI + one static HTML.**
+
+## Architecture (L1–L4 + ops)
+
+```
+ harnesses ── /v1/chat/completions + /v1/messages ──▶  L1 transport
+                              (translate · stream · auth · cooldowns)
+                    ┌── L3 selection   classifier → tier pool → session pin
+                    ├── L2 registry     class → canonical model → binding
+                    └── L4 policy       billing_model · action matrix · budgets
+
+ ops: health gate (entitlement probes) · registry drift · usage.jsonl → static dashboard
+```
+
+| Layer | Exists today | To build | Copy from |
+|---|---|---|---|
+| L1 transport | dual-intake translation, streaming, cooldown/quarantine | gateway `/v1/models` contract; SSE/translate scar tissue | claude-code-router (MIT, 26k★, very active) |
+| L2 registry | `upb registry build/drift/slots/resolve` + snapshots | capability classes + class→binding resolver wired into `model_map`; entitlement state per binding | models.dev `catalog.json`; Codex `models.json` shape |
+| L3 selection | — (static priority) | heuristic classifier → tier pool; session pinning | SimpleClawRouter; LiteLLM heuristic + `session_affinity` |
+| L4 policy | priority, cooldown, pricing | typed failure taxonomy + action matrix; `billing_model: subscription\|metered\|free`; per-harness budget caps | Hermes `error_classifier.py`; LiteLLM `allowed_fails_policy`; RouteLLM thresholds (learned, later) |
+| Ops | health gate + weekly cron, usage.jsonl, `upb verify` | rate-limit-header capture → cooldown resets; credential rotation; `upb dashboard` (static HTML); eval-before-route | gpt-load (tbphp); Gemini CLI `ModelAvailabilityService` |
+
+## Module list — each is one module plus one test
+
+- **M0 — failure taxonomy.** Port Hermes `FailoverReason` (~30 typed reasons
+  with recovery-hint bundles) into `router/src/utils/errors.ts`, replacing the
+  3-value `ErrorCategory`. Test: status→class→action fixtures.
+- **M1 — gateway model discovery.** `GET /v1/models?limit=1000` →
+  `{data:[{id,display_name,description}]}`, any redirect treated as failure
+  (the Claude Code gateway contract). Test: envelope shape, no-redirect rule.
+- **M2 — class layer (L2 completion).** `classes:` + `bindings:` in
+  `registry.yaml`; the resolver feeds `model_map`. Test: class→provider against
+  a fixture catalog; a rename fixture proves churn survives (same class, new id).
+- **M3 — classifier + session pin (L3).** No-dependency weighted heuristic
+  (~100 lines) → tier pool → model; pin per session id with TTL. Test: labeled
+  prompt fixtures; pin re-resolution on failure.
+- **M4 — translation scars (Lane C).** Mine claude-code-router for known
+  breakages (SSE multi-byte chunk splits, tool-call reassembly, count_tokens)
+  and land each as a regression fixture in `translate.ts`/`stream.ts`.
+- **M5 — credential rotation + rate-limit resets.** Per-provider key pools
+  (ollama #1/#2 today); parse ratelimit/reset headers into the cooldown
+  registry with real reset times. Test: rotation on 401/402; reset honored.
+- **M6 — usage + dashboard.** Extend `usage.jsonl` with a ratelimit snapshot
+  and the client token; `upb dashboard` emits one static HTML (cost by
+  provider/model/harness/day). No server.
+- **M7 — eval-before-route.** A binding enters rotation only with a tiny
+  probe-suite score (extends `upb verify` + the health gate). Routeability
+  audit first — see research.
+
+## Research anchors (the 2025–2026 wave)
+
+- **Survey**: arXiv 2603.04445 — *Dynamic Model Routing and Cascading for
+  Efficient LLM Inference* (Feb 2026, 113 refs). The field splits into
+  predict-then-route vs try-verify-escalate (cascade). Take: the taxonomy;
+  the cascade loop is UPB's later quality play.
+- **Routeability audit**: arXiv 2611.34825 (RAP / RouteabilityBench) — audit
+  whether a portfolio has prompt-specific variation at all before building a
+  router. Take: `upb routeable` as the demand-side gate; the health gate is
+  the supply-side one.
+- **Benchmarks / frameworks**: LLMRouterBench (2601.07206), LLMRouter
+  infrastructure (2608.06867), RouterArena (2510.00202). Take: eval-harness
+  shapes for M7.
+- **The agentic constraint**: route per session, never per turn — per-turn
+  routing invalidates the prompt cache (Not Diamond interactive-benchmarks
+  work; LiteLLM `session_affinity`). Take: M3's pinning is mandatory.
+- **Cascade line**: FrugalGPT (2305.05176) → GATEKEEPER (2502.19335) →
+  Cluster-Route-Escalate (2606.27457) → RLCascadeRouter / Router-R1
+  (2608.15817, agentic). Take: route-cheap-verify-escalate as a future M8 —
+  only with a cheap checker, or routing loses (see Nadir's 10x-conditions math).
+- **Learned routing (optional, last)**: RouteLLM (ICLR'25 — thresholds are
+  dataset-specific; read `calibrate_threshold.py` first), IRT-Router (ACL'25,
+  interpretable). Only after M7 proves it is worth it.
+
+## Milestones
+
+- **MS1 — Lane C hardened** (M0+M1+M4): Claude Code discovers UPB, failures
+  are typed, SSE scars fixed. Ship = `upb doctor` green + Claude Code e2e.
+- **MS2 — router-of-routers core** (M2+M3): classes resolve, tiers route,
+  sessions pinned. Ship = `upb resolve coding.fast --json` answers across
+  providers; the churn fixture passes.
+- **MS3 — spine ops** (M5+M6): rotation, resets, dashboard. Ship = the
+  dashboard renders a day of real traffic correctly.
+- **MS4 — quality loop** (M7, optional M8): routeability audit →
+  eval-before-route → cascade. Ship = a lane enters rotation only with a score.
+- Deployment stays the tailnet spine (docker on orcrist via tailnet-infra) or
+  lean per-machine — decided at G2, after the launcher split (Lane D).
+
+## Non-goals — the anti-bloat constitution
+
+1. Copy contracts, schemas and data first — they cannot rot into bloat.
+2. Copy code only from small single-purpose modules; each lands as one module
+   plus one test.
+3. No new router dependency unless it deletes more code than it adds.
+4. Every mechanism must retire a manual one (the classifier retires
+   hand-pinned slots; the health job retires discovered-by-failing).
+5. License check before any code copy: claude-code-router MIT; gpt-load MIT
+   (verify on import); NadirClaw is source-available → patterns only, no code;
+   LiteLLM → semantics only, never the package.
+6. No DB, no UI server, no multi-tenancy (G4 exists for the day that changes).
+
+## Proven today — do not re-prove
+
+Dual-intake translation (live calls, 2026-10-23); registry build/drift/snapshot
+(218 ids across 4 providers, this session); health gate + `--apply` + weekly
+cron; Mistral education wired end-to-end in Hermes and OpenCode — all three
+`mistral-vibe-cli-*` models plus `zai-glm-5-3` answered through the full Hermes
+path this session; `upb verify` catalog audit (12/12 matched). **Not proven**:
+router-as-service on macOS (launchd blocker stands until the G2 decision), the
+class layer, the classifier.
