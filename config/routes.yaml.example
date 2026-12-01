@@ -111,12 +111,16 @@ providers:
     priority: 35   # between zen (30) and litellm (40)
     enabled: true
     headers:
-      User-Agent: mistral-client-python/Mistral-Vibe/2.21.0   # mimic Vibe CLI client so requests match the plan's expected client
-    # Model ids verified callable with the Vibe key on 2026-08-17 (all HTTP 200).
-    # Billing split (docs.mistral.ai/deployment/laplateforme/pricing): the three
-    # mistral-vibe-cli-* models are the Pro-subscription surface (flat fee);
-    # platform models are metered — they draw down the Pro plan's included
-    # monthly API credits pay-as-you-go. Pricing below ≈ credit burn rate.
+      User-Agent: mistral-client-python/Mistral-Vibe/2.21.0   # optional as of 2026-12-01 (plain curl verified upstream); kept for client parity
+    # Model ids verified callable with the education-plan key on 2026-12-01
+    # (all HTTP 200 via plain curl — no User-Agent header required upstream;
+    # the header below is kept for client parity). Billing split: the three
+    # mistral-vibe-cli-* models are the subscription surface (flat fee);
+    # platform models are metered — they draw down the plan's included
+    # monthly API credits. Versioned ids beat -latest aliases here: churn
+    # resistance is the point. Pricing kept only where the id is unchanged
+    # since 2026-08-17; changed/new ids carry no price until verified against
+    # docs.mistral.ai/deployment/laplateforme/pricing.
     models:
       mistral-vibe-cli-fast:
         port: 8810   # subscription-included (Vibe CLI "fast")
@@ -124,21 +128,12 @@ providers:
         port: 8811   # subscription-included (Vibe CLI default)
       mistral-vibe-cli-with-tools:
         port: 8812   # subscription-included (Vibe CLI tools variant)
-      mistral-medium-latest:
-        port: 8813
-        pricing:
-          input_per_1m: 1.50
-          output_per_1m: 7.50
-      mistral-large-latest:
-        port: 8814
-        pricing:
-          input_per_1m: 0.50
-          output_per_1m: 1.50
+      mistral-medium-2604:
+        port: 8813   # pricing unverified 2026-12-01
+      mistral-large-4:
+        port: 8814   # pricing unverified 2026-12-01
       mistral-small-latest:
-        port: 8815
-        pricing:
-          input_per_1m: 0.15
-          output_per_1m: 0.60
+        port: 8815   # pricing unverified 2026-12-01 (alias now resolves to small-2603)
       codestral-latest:
         port: 8816
         pricing:
@@ -154,6 +149,12 @@ providers:
         pricing:
           input_per_1m: 0.10   # + $0.004/min audio — token pricing covers text
           output_per_1m: 0.40
+      zai-glm-5-3:
+        port: 8819   # GLM 5.3, Mistral-hosted; pricing unverified 2026-12-01
+      zai-glm-5-3-flash:
+        port: 8820   # vision-capable flash; pricing unverified 2026-12-01
+      deepseek-v4-1-flash-1017:
+        port: 8821   # pricing unverified 2026-12-01
   litellm:
     label: Lusófona LiteLLM Gateway
     kind: upb
