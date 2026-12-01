@@ -20,7 +20,7 @@ import { AnthropicStreamTransformer, createKeepaliveStream } from './utils/strea
 import { responsesRequestToChat, chatToResponsesResponse, ChatToResponsesStream } from './utils/responses.js';
 import { getAdapter, listAdapters } from './adapters/registry.js';
 import { classifyFailure, shouldRetry, getRetryDelay, FailoverReason } from './utils/errors.js';
-import { listGatewayModels } from './utils/gateway.js';
+import { listGatewayModels, gatewayClassEntries } from './utils/gateway.js';
 import { logUsage, extractUsage, extractUsageFromSSE, computeCostUsd, aggregateUsage } from './utils/usage-logger.js';
 import { CooldownRegistry, DEFAULT_COOLDOWN_SECONDS, ProviderQuarantinedError } from './utils/cooldown.js';
 import { mergeProviderHeaders } from './utils/headers.js';
@@ -60,9 +60,56 @@ interface ResolvedProvider {
   model: string; // the actual model name to send to the provider
 }
 
+// ── Capability classes ──
+// A class is a stable name over an ordered chain of provider/model ids
+// (routes.yaml `classes:`, owned by `upb resolve --emit`). A request for
+// "class/<name>" resolves the chain at request time: the winner is the first
+// member not currently quarantined, so a cooled provider is skipped by
+// re-resolution — the class never hard-codes a target. Classes are stable,
+// ids are not: harnesses pin the class, churn only rewrites the chain.
+
+function resolveClassChain(className: string): ResolvedProvider {
+  const ids = routerCfg.classes?.[className];
+  if (!ids || !ids.length) {
+    const known = Object.keys(routerCfg.classes || {});
+    throw new Error(
+      `unknown class '${className}'` +
+      (known.length ? ` — known classes: ${known.join(', ')}` : ' — no classes block in routes.yaml'),
+    );
+  }
+  let live: ResolvedProvider | null = null;
+  let firstResolved: ResolvedProvider | null = null;
+  let quarantined = 0;
+  for (const id of ids) {
+    if (id.startsWith('class/')) {
+      throw new Error(`class '${className}' names another class ('${id}') — chains must name provider/model ids`);
+    }
+    let member: ResolvedProvider;
+    try {
+      member = resolveProvider(id);
+    } catch {
+      log(`[class] '${className}': member '${id}' does not resolve — skipped`);
+      continue;
+    }
+    if (!firstResolved) firstResolved = member;
+    if (cooldown.isQuarantined(member.name)) { quarantined++; continue; }
+    if (!live) live = member;
+  }
+  if (live) return live;
+  if (quarantined && firstResolved) {
+    // every resolvable member is in cooldown — the 503 shape clients expect
+    throw new ProviderQuarantinedError(
+      firstResolved.name, cooldown.remainingSeconds(firstResolved.name), className);
+  }
+  throw new Error(`class '${className}': no member resolves — check the classes block in routes.yaml`);
+}
+
 function resolveProvider(
   model: string,
 ): ResolvedProvider {
+  // Capability class intake: "class/coding.fast" resolves the chain live
+  if (model.startsWith('class/')) return resolveClassChain(model.slice('class/'.length));
+
   // Extract prefix from model name (e.g., "litellm/qwopus3.5" → prefix "litellm", model "qwopus3.5")
   const slashIdx = model.indexOf('/');
   const prefix = slashIdx > 0 ? model.slice(0, slashIdx) : '';
@@ -253,7 +300,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     if (q !== -1) {
       limit = Number(new URLSearchParams(req.url.slice(q + 1)).get('limit')) || 0;
     }
-    let models = listGatewayModels(routerCfg.providers);
+    let models = [...listGatewayModels(routerCfg.providers), ...gatewayClassEntries(routerCfg.classes)];
     if (limit > 0) models = models.slice(0, limit);
 
     res.writeHead(200, {

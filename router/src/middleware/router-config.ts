@@ -51,6 +51,12 @@ export interface RouterConfig {
   };
   providers: Record<string, ProviderDefinition>;
   active_provider: string;
+  // Capability classes: a stable name ("coding.fast") → an ordered chain of
+  // provider/model ids, emitted by `upb resolve --emit`. A request for
+  // "class/<name>" walks the chain (winner first, then the failover ladder).
+  // Classes are stable, ids are not — harnesses pin the class, churn only
+  // rewrites the chain.
+  classes?: Record<string, string[]>;
 }
 
 const DEFAULT_CONFIG: RouterConfig = {
@@ -130,6 +136,7 @@ function mergeWithDefaults(parsed: Partial<RouterConfig>, _sourcePath: string): 
     defaults: { ...DEFAULT_CONFIG.defaults, ...(parsed.defaults || {}) },
     providers: (parsed.providers || {}) as Record<string, ProviderDefinition>,
     active_provider: parsed.active_provider || DEFAULT_CONFIG.active_provider,
+    classes: parsed.classes,
   };
 }
 

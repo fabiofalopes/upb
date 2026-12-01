@@ -49,3 +49,20 @@ export function listGatewayModels(
   }
   return models;
 }
+
+// Capability classes are router-level routes: a stable name over an ordered
+// chain of provider/model ids. Listed so harnesses can discover and pin the
+// class; the chain itself lives in routes.yaml (`upb resolve --emit` owns it).
+export function gatewayClassEntries(
+  classes: Record<string, string[]> = {},
+  now: number = Math.floor(Date.now() / 1000),
+): GatewayModelEntry[] {
+  return Object.entries(classes).map(([name, chain]) => ({
+    id: `class/${name}`,
+    object: 'model' as const,
+    created: now,
+    owned_by: 'upb',
+    display_name: name,
+    description: `capability class → ${chain.join(' → ')}`,
+  }));
+}
