@@ -70,6 +70,11 @@ export class AnthropicStreamTransformer extends Transform {
   private ctx: StreamContext;
   private pendingData = '';
   private keepaliveInterval: ReturnType<typeof setInterval> | null = null;
+  // Streaming UTF-8 decode: chunks can END mid multi-byte character, and
+  // Buffer.toString('utf-8') emits U+FFFD there (the claude-code-router #1672
+  // bug class). The decoder holds the partial sequence until the next chunk
+  // completes it.
+  private utf8 = new TextDecoder('utf-8');
 
   constructor(model: string) {
     super({ objectMode: false });
@@ -87,7 +92,7 @@ export class AnthropicStreamTransformer extends Transform {
 
   _transform(chunk: Buffer, _encoding: string, callback: TransformCallback): void {
     this.ctx.lastEmitTime = Date.now();
-    this.pendingData += chunk.toString('utf-8');
+    this.pendingData += this.utf8.decode(chunk, { stream: true });
 
     const events = parseSSELines(this.pendingData);
     // Retain incomplete data (after last \n\n); keep everything if no boundary yet
@@ -324,6 +329,8 @@ export class AnthropicStreamTransformer extends Transform {
   }
 
   _flush(callback: TransformCallback): void {
+    // Release any partial multi-byte tail the decoder is still holding
+    this.pendingData += this.utf8.decode();
     if (this.ctx.state !== StreamState.DONE) {
       this.emitDone();
     }

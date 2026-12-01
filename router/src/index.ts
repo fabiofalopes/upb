@@ -17,7 +17,8 @@ import { loadRouterConfig, type ProviderDefinition, type RouterConfig } from './
 import { translateRequest, translateResponse, translateError, estimateTokenCount } from './utils/translate.js';
 import { AnthropicStreamTransformer, createKeepaliveStream } from './utils/stream.js';
 import { getAdapter, listAdapters } from './adapters/registry.js';
-import { classifyError, shouldRetry, getRetryDelay, ErrorCategory } from './utils/errors.js';
+import { classifyFailure, shouldRetry, getRetryDelay, FailoverReason } from './utils/errors.js';
+import { listGatewayModels } from './utils/gateway.js';
 import { logUsage, extractUsage, extractUsageFromSSE, computeCostUsd, aggregateUsage } from './utils/usage-logger.js';
 import { CooldownRegistry, DEFAULT_COOLDOWN_SECONDS, ProviderQuarantinedError } from './utils/cooldown.js';
 import { mergeProviderHeaders } from './utils/headers.js';
@@ -239,34 +240,18 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     return;
   }
 
-  // ── GET /v1/models — List available models ──
-  if (req.method === 'GET' && req.url === '/v1/models') {
-    const models: Array<{ id: string; object: string; created: number; owned_by: string }> = [];
-    const now = Math.floor(Date.now() / 1000);
-
-    for (const [name, def] of Object.entries(routerCfg.providers)) {
-      if (def.enabled === false) continue;
-      // List the ids a client can actually send: provider-namespaced model ids
-      // (prefix-routed), claude-* wire names (model_map-routed), and the BARE
-      // LANE ALIAS (model_map key === provider name) — the short id we type:
-      //   upb run <mac-big>/glm53flash   instead of
-      //   upb run <mac-big>/glm53flash/GLM-5.3-Flash-GGUF
-      const push = (id: string) => {
-        if (id && !models.find(m => m.id === id)) {
-          models.push({ id, object: 'model', created: now, owned_by: name });
-        }
-      };
-      for (const modelId of Object.keys(def.models || {})) {
-        push(`${name}/${modelId}`);
-      }
-      for (const key of Object.keys(def.model_map || {})) {
-        if (key.startsWith(`${name}/`) || key.startsWith('claude-') || key === name) push(key);
-      }
+  // ── GET /v1/models — gateway model discovery (Claude Code contract) ──
+  // Answers directly (never a redirect — the client treats redirects as
+  // failure) with {data:[{id, display_name, description}]}; the optional
+  // `limit` query param (Claude Code sends limit=1000) caps the list.
+  if (req.method === 'GET' && (req.url === '/v1/models' || req.url?.startsWith('/v1/models?'))) {
+    let limit = 0;
+    const q = req.url.indexOf('?');
+    if (q !== -1) {
+      limit = Number(new URLSearchParams(req.url.slice(q + 1)).get('limit')) || 0;
     }
-
-    // Claude Code wire names are advertised only when a provider actually maps
-    // them (the loop above already lists model_map keys) — advertising an
-    // unmapped wire name would resolve to the active provider and 404.
+    let models = listGatewayModels(routerCfg.providers);
+    if (limit > 0) models = models.slice(0, limit);
 
     res.writeHead(200, {
       'Content-Type': 'application/json',
@@ -603,22 +588,23 @@ async function forwardToProvider(
         providerError = adapter.transformError(providerError);
 
         const errorType = (providerError.error as Record<string, unknown>)?.type as string || 'unknown';
-        const category = classifyError(providerRes.status, errorType);
-        console.error(`[proxy] Provider error: ${providerRes.status} ${errorType} [${category}]`);
+        const failure = classifyFailure(providerRes.status, errorType, errorText);
+        console.error(`[proxy] Provider error: ${providerRes.status} ${errorType} [${failure.reason}]`);
+        if (failure.detail) console.warn(`[churn] ${failure.detail}`);
 
-        if (providerRes.status === 429) {
+        if (failure.reason === FailoverReason.rate_limit || failure.reason === FailoverReason.upstream_rate_limit) {
           cooldown.mark(resolved.name);
-          console.warn(`[cooldown] ${resolved.name} marked for ${cooldown.remainingSeconds(resolved.name)}s (429 rate limit)`);
+          console.warn(`[cooldown] ${resolved.name} marked for ${cooldown.remainingSeconds(resolved.name)}s (rate limit)`);
         }
 
-        if (shouldRetry(category, attempt, MAX_RETRIES)) {
+        if (shouldRetry(failure, attempt, MAX_RETRIES)) {
           lastError = { statusCode: providerRes.status, text: errorText };
           continue;
         }
 
-        if (category === ErrorCategory.RETRYABLE) {
+        if (failure.shouldCooldown) {
           cooldown.mark(resolved.name);
-          console.warn(`[cooldown] ${resolved.name} marked for ${cooldown.remainingSeconds(resolved.name)}s (retries exhausted: ${providerRes.status})`);
+          console.warn(`[cooldown] ${resolved.name} marked for ${cooldown.remainingSeconds(resolved.name)}s (retries exhausted: ${failure.reason})`);
         }
 
         if (translateResponse_toAnthropic) {
@@ -751,11 +737,16 @@ async function forwardToProvider(
 
     } catch (err) {
       const isTimeout = (err as Error).name === 'TimeoutError';
-      const category = isTimeout ? ErrorCategory.RETRYABLE : classifyError(0, 'fetch_error');
-      console.error(`[proxy] Request failed (attempt ${attempt + 1}): ${(err as Error).message} [${category}]`);
+      const failure = isTimeout ? classifyFailure(408, 'timeout') : classifyFailure(0, 'fetch_error');
+      console.error(`[proxy] Request failed (attempt ${attempt + 1}): ${(err as Error).message} [${failure.reason}]`);
 
-      if (shouldRetry(category, attempt, MAX_RETRIES)) {
+      if (shouldRetry(failure, attempt, MAX_RETRIES)) {
         continue;
+      }
+
+      if (failure.shouldCooldown) {
+        cooldown.mark(resolved.name);
+        console.warn(`[cooldown] ${resolved.name} marked for ${cooldown.remainingSeconds(resolved.name)}s (transport exhausted: ${failure.reason})`);
       }
 
       const errorPayload = {
