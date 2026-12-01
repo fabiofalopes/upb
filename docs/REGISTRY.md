@@ -150,6 +150,37 @@ provider plus the id that provider actually uses. `ollama-cloud` serves the
 same canonical model as `deepseek-v4-pro:0813`; the winner is whichever
 binding ranks best on status and provider priority.
 
+## Classes — the answer across providers
+
+A slot resolving to one winner is the registry's view. The router needs the
+**whole ladder**: if the winner is in quarantine, the next binding serves —
+without anyone editing anything. That answer is the capability class:
+
+```console
+$ upb resolve primary.coding --json
+{
+  "class": "primary.coding",
+  "winner": "deepseek/deepseek-v4-pro",
+  "chain": [ ... every qualifying binding, across providers, in order ... ],
+  "rejections": [ "c/rich: provider not routable", ... ]
+}
+```
+
+`upb resolve --emit` writes that answer into routes.yaml as the generated
+`classes:` block (marker-delimited; everything outside the markers survives
+byte-for-byte). The router serves two intakes over it:
+
+- `model: "class/<name>"` — pin the class; the chain resolves at request
+  time, so a quarantined member is skipped by re-resolution.
+- `model: "class/auto"` — the heuristic classifier picks the class per
+  request (image → vision, code-and-tools → coding, long deliberate
+  reasoning → reasoning, everything else → the default class). Sessions
+  (`x-upb-session` header) pin to their first-turn pick for cache warmth;
+  a quarantined pin re-resolves to the next chain member.
+
+Classes are stable, ids are not: after upstream churn, `upb registry build`
++ `upb resolve --emit` is the whole update.
+
 ## Where everything sits
 
 ![The full routing stack](diagrams/mermaid-routing-stack.png)
@@ -218,6 +249,8 @@ endpoint) or reconstruct from local session logs. ccusage tells you how much you
 | `upb registry slots` | List intent slots and what each resolves to |
 | `upb registry resolve SLOT` | Resolve one slot to a concrete binding |
 | `upb registry drift` | Compare the registry against live provider catalogues |
+| `upb resolve CLASS [--json]` | The class answer across providers: winner + failover chain + rejections |
+| `upb resolve --emit` | Rewrite the generated `classes:` block in routes.yaml (the router's chains) |
 | `upb snapshot [--label L]` | Record what was running right now |
 
 ### Build
@@ -424,13 +457,20 @@ upb registry build
 
 ```console
 $ python3 cli/test_registry.py
-Ran 32 tests in 0.3s
+Ran 40 tests in 0.3s
 OK
 ```
 
-Covering rename detection, slot resolution (including the cost-ceiling
-semantics and the enabled/routable distinction), the validation rules, rebuild
-merge semantics, and the CLI surface.
+Covering rename detection, slot resolution and the full chain resolver
+(including the cost-ceiling semantics and the enabled/routable
+distinction), the validation rules, rebuild merge semantics, family
+canonical carryover (the churn fixture: same class, new id), the classes
+emit surgery (idempotent, comment-preserving, collision-refused), and the
+CLI surface.
+
+The router's half runs under `router/` (node:test): class intake, chain
+failover, and the `class/auto` classifier + session-pin e2e —
+`cd router && npm test`, 41 tests.
 
 ## Diagram sources
 

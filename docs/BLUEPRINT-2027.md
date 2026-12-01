@@ -178,8 +178,18 @@ intake — request/response/SSE translation proven by a mock-upstream e2e
 through the booted router — 28 tests green, 50/50 clean parallel stress runs
 (router diagnostics now go to stderr and `port: 0` is supported, which killed
 the node:test stdout-frame flake).
+MS2 fully landed: `upb resolve <class> --json` answers across providers
+(live: primary.coding → a 9-binding chain across 4 providers), the churn
+fixture passes (version-stamped rename + lagging models.dev → same class,
+new id, family canonical carryover), `--emit` feeds the router's `classes:`
+block (live routes.yaml carries it, idempotent), the router serves
+`class/<name>` (chain re-resolution skips quarantined members — e2e) and
+`class/auto` (heuristic classifier → class; x-upb-session pins hold the
+first-turn pick and re-resolve on quarantine — e2e). 40 CLI + 41 router
+tests green.
 **Not proven**:
 live Codex e2e (local Codex CLI is broken — vendor binary ENOENT; the mock
 e2e covers the wire contract),
-router-as-service on macOS (launchd blocker stands until the G2 decision), the
-class layer, the classifier.
+router-as-service on macOS (launchd blocker stands until the G2 decision).
+The classifier's accuracy against real traffic is unmeasured — the heuristic
+is fixture-tested, not traffic-tuned.
