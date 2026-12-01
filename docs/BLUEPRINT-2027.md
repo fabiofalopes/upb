@@ -171,9 +171,15 @@ Dual-intake translation (live calls, 2026-10-23); registry build/drift/snapshot
 (218 ids across 4 providers, this session); health gate + `--apply` + weekly
 cron; Mistral education wired end-to-end in Hermes and OpenCode — all three
 `mistral-vibe-cli-*` models plus `zai-glm-5-3` answered through the full Hermes
-path this session; `upb verify` catalog audit (12/12 matched). MS1 core landed: the failure
+path this session; `upb verify` catalog audit (12/12 matched). MS1 fully landed: the failure
 taxonomy (deterministic classes never quarantine), the Claude Code
-`/v1/models` gateway contract, and streaming UTF-8 decode — 23 tests green.
+`/v1/models` gateway contract, streaming UTF-8 decode, and the M8 Responses
+intake — request/response/SSE translation proven by a mock-upstream e2e
+through the booted router — 28 tests green, 50/50 clean parallel stress runs
+(router diagnostics now go to stderr and `port: 0` is supported, which killed
+the node:test stdout-frame flake).
 **Not proven**:
+live Codex e2e (local Codex CLI is broken — vendor binary ENOENT; the mock
+e2e covers the wire contract),
 router-as-service on macOS (launchd blocker stands until the G2 decision), the
 class layer, the classifier.
